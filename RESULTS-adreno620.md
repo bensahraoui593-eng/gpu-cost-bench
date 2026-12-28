@@ -110,3 +110,46 @@ Sustained budget after throttling: 33.3 ms × 0.79 ≈ **26 ms**, not 33.3.
 The 2011 tier moved. On WebView draw numbers it was marginal; on Chrome numbers the submission
 term halves and it becomes a target you could plausibly hit — but the margin is 0 to −30 %, so every
 one of the optimisations has to land. 2015+ does not move at all.
+
+---
+
+# Run 3 — 10-minute soak, fixed loop
+
+Chrome, same device. One full-canvas heavy pass per frame, `sync()` every frame, yield every frame.
+
+| t | ms/frame | fps-equiv |
+|---|---|---|
+| 0 s | 32.6 | 30.7 (warmup: shader compile + first draw) |
+| 60 s | 18.2 | 54.9 |
+| 120 s | 19.2 | 52.1 |
+| 180 s | 18.5 | 54.1 |
+| 240 s | 16.5 | 60.6 |
+| 300 s | 17.9 | 55.9 |
+| 360 s | 18.2 | 54.9 |
+| 420 s | 18.7 | 53.5 |
+| 480 s | 16.7 | 59.9 |
+| 540 s | 17.6 | 56.8 |
+| 600 s | 18.0 | 55.6 |
+
+**Result: no throttling.** First five minutes mean 18.06 ms, last five 17.84 ms — flat, with a
+spread of 16.5–19.2 ms (±7 %) that looks like ordinary jitter. Ten minutes of continuous full-screen
+ALU load on a 6.5-inch chassis, and the 620 held its clock.
+
+**Retraction:** the previously reported −21 % (59.9 → 47.5) over ten minutes was an artefact of the
+broken loop that counted iterations instead of frames, and the Chrome kill was that loop starving the
+compositor. With `sync()` + yield, no kill, no drift. The 0.79 thermal derate is withdrawn; the
+sustained budget is the full 33.3 ms at 30 fps.
+
+`t=0` at 32.6 ms is warmup, not throttling — first draw includes shader compile.
+
+Note the 17.9 ms here versus 15.0 ms median in run 1's A test, on what should be the same workload.
+That gap is median-versus-mean: A reports the median of 25 samples, the soak reports every frame,
+including GC pauses and compositor interruptions. Sustained-realistic is ~18 ms, best-case is 15 ms.
+
+## Consequence for the envelope
+
+One heavy full-canvas pass costs 15–18 ms at native 2.29 Mpx, i.e. **6.0–7.2 ms at 720p**. Against a
+33.3 ms frame at 30 fps that is **4.6–5.5 heavy full-screen passes**, or 2.3–2.8 at 60 fps.
+
+Read as a design rule: deferred rendering with a 4–5 pass G-buffer is out of reach at 720p/60 and sits
+right at the edge at 720p/30. Forward rendering with one main pass plus a cheap shadow pass fits.
