@@ -1,0 +1,273 @@
+<!doctype html>
+<html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
+<title>gpu-cost-bench · G architecture</title>
+<style>
+  html,body{margin:0;background:#0b0f14;color:#dbe6f2;font:13px/1.45 ui-monospace,Menlo,monospace}
+  #stage{position:fixed;inset:0;overflow:hidden}
+  canvas{width:100vw;height:100vh;display:block}
+  #ui{position:fixed;left:0;right:0;bottom:0;padding:8px;background:linear-gradient(#0b0f14cc,#0b0f14ee)}
+  #out{white-space:pre;font-size:11px;line-height:1.35;max-height:44vh;overflow:auto}
+  button{background:#16222f;color:#cfe3f7;border:1px solid #26384c;border-radius:8px;padding:9px 10px;font:12px ui-monospace,monospace;margin:0 4px 6px 0}
+  button.hot{background:#123;border-color:#2b6c8a}
+  #dev{color:#7f93ad;font-size:10px;margin:2px 0 6px}
+</style></head>
+<body>
+<div id="stage"><canvas id="c"></canvas></div>
+<div id="ui">
+  <div id="dev">G · same frame, three render architectures</div>
+  <div>
+    <button class="hot" id="g1">G1 forward</button>
+    <button class="hot" id="g2">G2 deferred</button>
+    <button id="g3">G3 deferred+shadow</button>
+    <button id="gall">G all</button>
+    <button id="bCopy">copy</button>
+    <button id="bClear">clear</button>
+  </div>
+  <div id="out">idle</div>
+</div>
+<script>
+const cv = document.getElementById('c');
+const out = document.getElementById('out');
+const dev = document.getElementById('dev');
+const gl = cv.getContext('webgl2', {antialias:false, alpha:false, depth:false, powerPreference:'high-performance'});
+
+const RES = [ ['native', 0], ['720p', 720], ['540p', 540] ];   // 0 = full canvas
+
+// ---------- shaders ----------
+const VS = `#version 300 es
+in vec2 p; out vec2 uv;
+uniform vec2 scl, off;
+void main(){ uv = p*scl+off; gl_Position = vec4(p, 0.0, 1.0); }`;
+
+// ~28 transcendentals per fragment: the same load as the A probe, so a pass here
+// costs the same 6.5 ms/Mpx that A measured.
+const HEAVY = `#version 300 es
+precision highp float; in vec2 uv; out vec4 o;
+uniform float t;
+void main(){
+  float v=0.0;
+  for(int i=1;i<=7;i++){
+    v += sin(uv.x*float(i)+t)*cos(uv.y*float(i*2)+t);
+    v += pow(abs(sin(uv.x*3.0+uv.y)), 1.5);
+    v += exp(-abs(uv.x-uv.y))*0.1;
+  }
+  v = abs(v)*0.2;
+  o = vec4(v*0.5, v*0.3, v*0.15, 1.0);
+}`;
+
+const FLAT = `#version 300 es
+precision highp float; in vec2 uv; out vec4 o; uniform vec3 col;
+void main(){ o = vec4(col,1.0); }`;
+
+// deferred geometry: three render targets in one pass
+const GBUF = `#version 300 es
+precision highp float; in vec2 uv;
+layout(location=0) out vec4 gA;
+layout(location=1) out vec4 gN;
+layout(location=2) out vec4 gD;
+void main(){
+  gA = vec4(0.6,0.55,0.5,1.0);
+  gN = vec4(normalize(vec3(uv*2.0-1.0, 1.0)), 1.0);
+  gD = vec4(gl_FragCoord.z, 0.0, 0.0, 1.0);
+}`;
+
+// deferred lighting: reads the three targets and does the heavy math
+const LIGHT = `#version 300 es
+precision highp float; in vec2 uv; out vec4 o;
+uniform sampler2D ta, tn, td; uniform float t;
+void main(){
+  vec3 a = texture(ta, uv).rgb, n = texture(tn, uv).rgb; float d = texture(td, uv).r;
+  float v=0.0;
+  for(int i=1;i<=7;i++){
+    v += sin(uv.x*float(i)+t)*cos(uv.y*float(i*2)+t);
+    v += pow(abs(sin(uv.x*3.0+uv.y)), 1.5);
+    v += exp(-abs(uv.x-uv.y))*0.1;
+  }
+  v = abs(v)*0.2*(0.5+0.5*n.z);
+  o = vec4(a*v*0.5, a*v*0.3+d*0.1, a*v*0.15, 1.0);
+}`;
+
+function sh(type, src){
+  const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
+  if(!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s)+"\n"+src);
+  return s;
+}
+function prog(vs, fs){
+  const p = gl.createProgram();
+  gl.attachShader(p, sh(gl.VERTEX_SHADER, vs));
+  gl.attachShader(p, sh(gl.FRAGMENT_SHADER, fs));
+  gl.bindAttribLocation(p, 0, 'p');
+  gl.linkProgram(p);
+  if(!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+  return p;
+}
+const pH = prog(VS, HEAVY), pF = prog(VS, FLAT), pG = prog(VS, GBUF), pL = prog(VS, LIGHT);
+const U = {
+  h: {t: gl.getUniformLocation(pH,'t'), scl: gl.getUniformLocation(pH,'scl'), off: gl.getUniformLocation(pH,'off')},
+  f: {col: gl.getUniformLocation(pF,'col'), scl: gl.getUniformLocation(pF,'scl'), off: gl.getUniformLocation(pF,'off')},
+  g: {scl: gl.getUniformLocation(pG,'scl'), off: gl.getUniformLocation(pG,'off')},
+  l: {t: gl.getUniformLocation(pL,'t'), scl: gl.getUniformLocation(pL,'scl'), off: gl.getUniformLocation(pL,'off'),
+      ta: gl.getUniformLocation(pL,'ta'), tn: gl.getUniformLocation(pL,'tn'), td: gl.getUniformLocation(pL,'td')},
+};
+
+const quad = gl.createBuffer();
+gl.bindBuffer(gl.ARRAY_BUFFER, quad);
+gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 1,-1, -1,1, 1,1]), gl.STATIC_DRAW);
+gl.bindBuffer(gl.ARRAY_BUFFER, quad);
+gl.enableVertexAttribArray(0);
+gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+
+// ---------- G-buffer (deferred) ----------
+let gRes = [0,0], gTex = [], gFbo = null, shadowTex = null, shadowFbo = null, MRT_OK = true;
+function tex2d(w,h){
+  const t = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, t);
+  gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA8,w,h,0,gl.RGBA,gl.UNSIGNED_BYTE,null);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  return t;
+}
+function ensureGBuffer(w,h){
+  if(gRes[0]===w && gRes[1]===h) return;
+  gRes = [w,h];
+  gTex.forEach(t=>gl.deleteTexture(t));
+  if(gFbo) gl.deleteFramebuffer(gFbo);
+  gTex = [tex2d(w,h), tex2d(w,h), tex2d(w,h)];
+  gFbo = gl.createFramebuffer();
+  gl.bindFramebuffer(gl.FRAMEBUFFER, gFbo);
+  gTex.forEach((t,i)=>gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0+i, gl.TEXTURE_2D, t, 0));
+  gl.drawBuffers([gl.COLOR_ATTACHMENT0, gl.COLOR_ATTACHMENT1, gl.COLOR_ATTACHMENT2]);
+  const st = gl.checkFramebufferStatus(gl.FRAMEBUFFER);
+  MRT_OK = (st === gl.FRAMEBUFFER_COMPLETE);
+  if(!MRT_OK){ dev.textContent += ' · MRT UNSUPPORTED (0x'+st.toString(16)+') — deferred disabled'; }
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  if(!shadowTex){
+    shadowTex = tex2d(1024,1024);
+    shadowFbo = gl.createFramebuffer();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, shadowFbo);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, shadowTex, 0);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  }
+}
+
+// ---------- resolution / sizing ----------
+function setRes(req){
+  const dpr = Math.min(window.devicePixelRatio||1, 3);
+  let w, h;
+  if(req === 0){ w = Math.round(window.innerWidth*dpr); h = Math.round(window.innerHeight*dpr); }
+  else { w = req; h = Math.round(req*window.innerHeight/window.innerWidth); }
+  if(cv.width!==w || cv.height!==h){ cv.width=w; cv.height=h; }
+  ensureGBuffer(w,h);
+  dev.textContent = 'G · ' + w+'x'+h + ' ('+(w*h/1e6).toFixed(2)+' Mpx)' + ' · dpr ' + dpr.toFixed(2);
+  return [w,h];
+}
+
+// ---------- timing (same discipline as the A-F probe) ----------
+const px1 = new Uint8Array(4);
+let SYNC = 0;
+function sync(){ gl.finish(); gl.readPixels(0,0,1,1,gl.RGBA,gl.UNSIGNED_BYTE,px1); }
+function calibrate(){ const s=[]; for(let i=0;i<21;i++){const t=performance.now(); sync(); s.push(performance.now()-t);} s.sort((a,b)=>a-b); SYNC=s[10]; }
+function measure(drawFn, frames){
+  frames = frames||24; const s=[];
+  for(let w=0; w<2; w++){ drawFn(); sync(); }
+  for(let i=0;i<frames;i++){ const t0=performance.now(); drawFn(); sync(); s.push(Math.max(0, performance.now()-t0-SYNC)); }
+  s.sort((a,b)=>a-b); return s[Math.floor(s.length/2)];
+}
+
+// ---------- the three architectures ----------
+const DRAWS = 500;
+function bgDraws(){ // scene geometry: same draw count in every architecture
+  gl.useProgram(pF);
+  gl.uniform3f(U.f.col, 0.2, 0.4, 0.7);
+  for(let i=0;i<DRAWS;i++){
+    const s = 0.03;
+    gl.uniform2f(U.f.scl, s, s);
+    gl.uniform2f(U.f.off, (i%23)/23*0.8-0.4, (i%17)/17*0.8-0.4);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  }
+}
+function fullPass(prog_, t){
+  gl.useProgram(prog_);
+  gl.uniform2f(prog_===pL?U.l.scl:U.h.scl, 1, 1);
+  gl.uniform2f(prog_===pL?U.l.off:U.h.off, 0, 0);
+  gl.uniform1f(prog_===pL?U.l.t:U.h.t, t);
+  gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+}
+
+function forward(){                        // 1 pixel pass + geometry
+  const [w,h] = CUR;
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  gl.viewport(0,0,w,h);
+  bgDraws();
+  fullPass(pH, performance.now()*0.001);
+}
+function deferred(shadow){                 // geometry->3 targets, then 1 lighting pass
+  const [w,h] = CUR;
+  if(shadow){                              // shadow depth-ish pass into 1024^2
+    gl.bindFramebuffer(gl.FRAMEBUFFER, shadowFbo);
+    gl.viewport(0,0,1024,1024);
+    bgDraws();
+  }
+  gl.bindFramebuffer(gl.FRAMEBUFFER, gFbo);
+  gl.viewport(0,0,w,h);
+  gl.useProgram(pG);
+  gl.uniform2f(U.g.scl,1,1); gl.uniform2f(U.g.off,0,0);
+  gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  bgDraws();
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  gl.viewport(0,0,w,h);
+  gl.useProgram(pL);
+  gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, gTex[0]); gl.uniform1i(U.l.ta,0);
+  gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, gTex[1]); gl.uniform1i(U.l.tn,1);
+  gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, gTex[2]); gl.uniform1i(U.l.td,2);
+  const t = performance.now()*0.001;
+  fullPass(pL, t);
+}
+
+// ---------- rows / UI ----------
+let ROWS = [];
+function renderRows(){
+  out.textContent = ROWS.map(r => r.label.padEnd(28,' ') + '  ' + r.ms.toFixed(2).padStart(8) + ' ms   ' + r.extra).join('\n');
+}
+function row(label, ms, extra){ ROWS.push({label, ms, extra:extra||''}); renderRows(); }
+
+let CUR = [1,1];
+const tick = () => new Promise(r=>setTimeout(r,60));
+
+async function runOne(tag, fn, resLabel){
+  if(!MRT_OK && tag.indexOf('G2')===0) { row(tag+' @'+resLabel, 0, 'skipped: no MRT'); return; }
+  const ms = measure(fn, 24);
+  const p30 = (33.3/ms), p60 = (16.6/ms);
+  row(tag+' @'+resLabel, ms, 'fps '+ (1000/ms).toFixed(1) + ' · fits 30fps×' + p30.toFixed(1) + ' / 60fps×' + p60.toFixed(1));
+  await tick();
+}
+
+async function runAll(){
+  ROWS = []; renderRows();
+  calibrate();
+  row('sync calibration', SYNC, 'subtracted from every sample');
+  for(const [lbl, req] of RES){
+    CUR = setRes(req);
+    await runOne('G1 forward', forward, lbl);
+    await runOne('G2 deferred', ()=>deferred(false), lbl);
+    await runOne('G3 deferred+shadow', ()=>deferred(true), lbl);
+    row('—', 0, '');
+  }
+  row('# note', 0, 'budget: 33.3ms=30fps, 16.6ms=60fps; scene = '+DRAWS+' draws in every config');
+}
+
+document.getElementById('g1').onclick = async ()=>{ CUR = setRes(0); calibrate(); ROWS=[]; await runOne('G1 forward', forward, 'native'); };
+document.getElementById('g2').onclick = async ()=>{ CUR = setRes(0); calibrate(); ROWS=[]; await runOne('G2 deferred', ()=>deferred(false), 'native'); };
+document.getElementById('g3').onclick = async ()=>{ CUR = setRes(0); calibrate(); ROWS=[]; await runOne('G3 deferred+shadow', ()=>deferred(true), 'native'); };
+document.getElementById('gall').onclick = runAll;
+document.getElementById('bCopy').onclick = ()=>{ navigator.clipboard.writeText(out.textContent); };
+document.getElementById('bClear').onclick = ()=>{ ROWS=[]; renderRows(); };
+
+CUR = setRes(0);
+window.addEventListener('resize', ()=>{ CUR = setRes(0); });
+row('ready', 0, 'tap G all — takes ~1 min');
+</script>
+</body></html>
