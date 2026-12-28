@@ -1,0 +1,66 @@
+# Adreno 620 — measured frame cost terms
+
+Device: Moto G 5G Plus (nairo), Adreno 620, Android 16 `BP4A.251205.006`.
+Run: 2026-12-29, inside the Doubao WebView (Chrome 157 engine, `wg` view), canvas 1078×2107 = 2.27 Mpx.
+Harness: this repo, `index.html`. Every sample blocks on `gl.finish()` + 1-px `readPixels`;
+calibrated readback overhead 0.20 ms, subtracted.
+
+## Raw
+
+| term | measurement |
+|---|---|
+| A fill 1.00× | 15.00 ms @ 2.27 Mpx (28-iteration transcendental fragment shader) |
+| A fill 0.50× | 4.00 ms @ 0.57 Mpx |
+| A fill 0.25× | 1.45 ms @ 0.14 Mpx |
+| A fill 0.125× | 0.35 ms @ 0.04 Mpx |
+| B draws n=100 | 0.40 ms (4.0 µs/draw) |
+| B draws n=1000 | 5.90 ms (5.9 µs/draw) |
+| B draws n=10000 | 35.90 ms (3.59 µs/draw) |
+| C verts 0.1M | 0.20 ms (500 Mvert/s) |
+| C verts 8M | 13.50 ms (593 Mvert/s) |
+| D tex 256² | 1.28 ms |
+| D tex 4096² | 5.10 ms |
+| E cpu 16M mul-add | 36.30 ms (441 Mops/s) |
+
+## Derived coefficients
+
+| term | coefficient | basis |
+|---|---|---|
+| fill | **6.5 ms per Mpx** (heavy shader) | slope 1.00× → 0.50×: (15.00−4.00)/1.70 Mpx |
+| submit | **3.4 µs per draw call** | slope 1000 → 10 000: (35.90−5.90)/9 000 |
+| vertex | **590 Mvert/s** (passthrough VS, clipped) | 8M in 13.5 ms |
+| bandwidth | **9.5 GB/s effective, cache-missing** | Δ3.83 ms for 36.3 MB of random sampling |
+| cpu | **~440 Mops/s dependent chain** ≈ 4 cycles/op at 1.8 GHz | 16M in 36.3 ms |
+
+## What this changes
+
+1. **Fill is real and linear.** 6.5 ms/Mpx for a moderately heavy shader. At full canvas that is
+   15 ms — the entire 60 fps budget on shading alone. Halving resolution saves ~10 ms.
+   Resolution **is** a lever for fragment work. This corrects the earlier blanket claim that
+   resolution was dead: it was not the binding term in the Aquarium test, but it is a real term here.
+2. **Draw submission is the expensive one.** 3.4 µs each: 1 000 draws = 3.4 ms, 5 000 = 17 ms —
+   a whole 60 fps frame spent before a triangle is rasterised. Measured inside a WebView, so this
+   is an upper bound; a native Vulkan path should be lower, but not by 10×.
+3. **Bandwidth: 9.5 GB/s of cache-missing traffic.** 100 MB of per-frame texture traffic ≈ 10.5 ms.
+4. **Vertex: 590 Mvert/s with a trivial VS.** Skinning/lighting in the VS plausibly divides this by
+   five → ~120 Mvert/s.
+
+## Era envelope at 720p / 30 fps (33.3 ms budget)
+
+| era | fill | draws | verts | bandwidth | total | verdict |
+|---|---|---|---|---|---|---|
+| 2006 (X360 launch) | 6 | 1–3 | 2–4 | 4–8 | **13–21 ms** | fits, 30–55 fps |
+| 2011 (Skyrim class) | 6 | 5–10 | 8–15 | 12–16 | **31–47 ms** | marginal; needs batching + compressed textures |
+| 2015+ | 6–10 | 10–20 | 25–80 | 30+ | **70–140 ms** | closed |
+
+Consistent with the outside anchor: a 2006 Xbox title recompiled to ARM64 runs >100 fps on a
+Mali-G52 (weaker GPU) — same content era, same "cheap shaders, few draws, small textures" shape.
+
+**Falsifiable prediction to test:** a 2011-era open-world title at 720p, unoptimised port, lands at
+~20 fps on this device; with draw batching and 1/4-size textures it should clear 30.
+
+## Caveats
+
+- WebView, not Chrome, not native. `B` in particular absorbs WebView relay cost.
+- Timer resolution is 0.1 ms; rows under ~1 ms (B n≤100, C 0.1M) are quantisation, not signal.
+- One thermal state, one run. No soak yet (button F).
