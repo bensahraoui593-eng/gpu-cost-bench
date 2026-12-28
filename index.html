@@ -310,29 +310,25 @@ async function expCPU() {
 async function expSoak() {
   resize();
   gl.useProgram(pHeavy);
-  const start = Date.now();
-  const dur = 10 * 60 * 1000;
-  let frames = 0, last = performance.now();
+  const dur = 10 * 60 * 1000, start = Date.now();
+  let n = 0, lastMark = -60;
   while (Date.now() - start < dur) {
     const t0 = performance.now();
-    for (let r = 0; r < 3; r++) {
-      gl.uniform2f(uHeavy.off, 0, 0); gl.uniform2f(uHeavy.scl, 1, 1);
-      gl.uniform1f(uHeavy.t, performance.now()*0.001);
-      gl.uniform2f(uHeavy.res, cv.width, cv.height);
-      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
-    }
-    gl.finish();
-    frames++;
+    gl.uniform2f(uHeavy.off, 0, 0); gl.uniform2f(uHeavy.scl, 1, 1);
+    gl.uniform1f(uHeavy.t, performance.now() * 0.001);
+    gl.uniform2f(uHeavy.res, cv.width, cv.height);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    sync();                      // real per-frame time, and yields to the compositor
+    const ms = performance.now() - t0;
+    n++;
     const el = Math.floor((Date.now() - start) / 1000);
-    note('F soak ' + el + 's / ' + (dur/1000) + 's   ' +
-      (frames / ((Date.now()-start)/1000)).toFixed(1) + ' fps   ' +
-      (cv.width) + 'x' + (cv.height));
-    if (el % 60 === 0) {
-      pushRow('F soak t=' + el + 's', (performance.now()-t0)/3, 'fps≈' +
-        (1000/((performance.now()-t0)/3)).toFixed(1));
+    note('F soak ' + el + 's / ' + (dur / 1000) + 's   ' + ms.toFixed(1) +
+      ' ms/frame   ' + (1000 / ms).toFixed(1) + ' fps-equiv   ' + cv.width + 'x' + cv.height);
+    if (el - lastMark >= 60) {
+      lastMark = el;
+      pushRow('F soak t=' + el + 's', ms, 'fps-equiv ' + (1000 / ms).toFixed(1));
     }
-    last = performance.now();
-    await tick0();
+    await new Promise(r => setTimeout(r, 4));
   }
 }
 

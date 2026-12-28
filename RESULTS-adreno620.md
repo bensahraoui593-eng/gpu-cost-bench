@@ -64,3 +64,49 @@ Mali-G52 (weaker GPU) — same content era, same "cheap shaders, few draws, smal
 - WebView, not Chrome, not native. `B` in particular absorbs WebView relay cost.
 - Timer resolution is 0.1 ms; rows under ~1 ms (B n≤100, C 0.1M) are quantisation, not signal.
 - One thermal state, one run. No soak yet (button F).
+
+---
+
+# Run 2 — Chrome, same device, same session
+
+`ANGLE (Qualcomm, Adreno 620, OpenGL ES 3.2)`, Chrome 159, canvas 1078×2126 = 2.29 Mpx.
+
+| term | Doubao WebView | Chrome | ratio |
+|---|---|---|---|
+| A fill 1.00× | 15.00 ms | 15.00 ms | **1.00** |
+| A fill 0.50× | 4.00 ms | 4.00 ms | 1.00 |
+| A fill 0.25× | 1.45 ms | 1.12 ms | 0.77 |
+| A fill 0.125× | 0.35 ms | 0.30 ms | 0.86 |
+| B draws n=10000 | 35.90 ms (3.59 µs) | **18.00 ms (1.80 µs)** | **0.50** |
+| C verts 8M | 13.50 ms | 17.40 ms | 1.29 |
+| E cpu 16M | 36.30 ms | 42.40 ms | 1.17 |
+
+Marginal draw cost, Chrome: (18.00 − 3.90) / 9 000 = **1.57 µs per draw call**, versus 3.33 µs in
+the WebView. Roughly half of the WebView figure was relay overhead, and the rest is driver-side.
+
+**Fill reproduces exactly across two independent engines (15.00 ms at 2.27/2.29 Mpx).** That
+coefficient is not an artefact: 6.5 ms per Mpx is the real number for this shader on this GPU.
+
+## Thermal: measured
+
+10-minute sustained run at full canvas: iteration rate fell **59.9 → 47.5 (−21 %)**, chassis hot,
+and Chrome froze and was killed at the 10-minute mark.
+
+Caveat on both numbers: the old soak loop queued GPU work without ever synchronising or yielding,
+so its "fps" was an iteration count, not a presented frame rate, and a watchdog kill is the expected
+outcome of that pattern. The soak has been rewritten to `sync()` every frame and yield; the −21 %
+direction is believable, the exact figure is not yet trustworthy. Rerun needed.
+
+## Revised envelope — sustained, 720p, 30 fps
+
+Sustained budget after throttling: 33.3 ms × 0.79 ≈ **26 ms**, not 33.3.
+
+| era | fill | draws (Chrome rate) | verts | bw | total cold | total hot | verdict |
+|---|---|---|---|---|---|---|---|
+| 2006 | 6 | 0.5–1.5 | 2–4 | 4–8 | 12–19 | 15–24 | fits with margin |
+| 2011 | 6 | 2.5–5 | 8–15 | 12–16 | 28–42 | 35–53 | reachable only with batching + texture work (−25–35 %) |
+| 2015+ | 6–10 | 5–10 | 25–80 | 30+ | 66–130 | 83–165 | closed |
+
+The 2011 tier moved. On WebView draw numbers it was marginal; on Chrome numbers the submission
+term halves and it becomes a target you could plausibly hit — but the margin is 0 to −30 %, so every
+one of the optimisations has to land. 2015+ does not move at all.
