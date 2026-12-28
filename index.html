@@ -171,28 +171,31 @@ function texOf(size) {
 }
 
 // ---------- timing ----------
-// Each frame repeats the workload `reps` times so sub-vsync costs are resolvable.
+// Synchronous busy-loop timing: repeats the workload `reps` times per sample and
+// blocks on gl.finish() + a 1-pixel readback, so we measure cost, not vsync.
+// No rAF dependency at all. readPixels is required: gl.finish() alone returns
+// before the GPU work is done on several drivers.
+const px1 = new Uint8Array(4);
+let SYNC = 0;
+function sync() { gl.finish(); gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px1); }
+function calibrate() {
+  const s = [];
+  for (let i = 0; i < 21; i++) { const t = performance.now(); sync(); s.push(performance.now() - t); }
+  s.sort((a, b) => a - b);
+  SYNC = s[10];
+}
 function measure(label, drawFn, reps, frames) {
-  return new Promise(res => {
-    frames = frames || 45;
-    const samples = [];
-    let i = 0, t0 = 0;
-    function tick(now) {
-      if (i === 0) { t0 = performance.now(); }
-      for (let r = 0; r < reps; r++) drawFn(r);
-      gl.finish();
-      const dt = performance.now() - t0;
-      samples.push(dt / reps);
-      t0 = performance.now();
-      if (++i < frames) requestAnimationFrame(tick);
-      else {
-        samples.sort((a,b)=>a-b);
-        const med = samples[Math.floor(samples.length/2)];
-        res({label, med, reps});
-      }
-    }
-    requestAnimationFrame(tick);
-  });
+  frames = frames || 25;
+  const samples = [];
+  for (let w = 0; w < 2; w++) { for (let r = 0; r < reps; r++) drawFn(r); sync(); }
+  for (let i = 0; i < frames; i++) {
+    const t0 = performance.now();
+    for (let r = 0; r < reps; r++) drawFn(r);
+    sync();
+    samples.push(Math.max(0, (performance.now() - t0 - SYNC)) / reps);
+  }
+  samples.sort((a, b) => a - b);
+  return {label, med: samples[Math.floor(samples.length / 2)], reps};
 }
 
 function note(txt) { out.textContent = txt; }
@@ -333,7 +336,7 @@ async function expSoak() {
   }
 }
 
-function tick0() { return new Promise(r => requestAnimationFrame(() => r())); }
+function tick0() { return new Promise(r => setTimeout(r, 16)); }
 
 // ---------- wiring ----------
 async function run(fn, name) {
@@ -343,7 +346,7 @@ async function run(fn, name) {
   try {
     note('running ' + name + ' ...');
     await fn();
-    note('done ' + name + ' — ' + ROWS.length + ' rows');
+    if (ROWS.length) renderRows(); else note('done ' + name + ' — no rows?');
   } catch (e) {
     note('ERROR in ' + name + ': ' + e.message);
   }
@@ -368,6 +371,8 @@ document.getElementById('bCopy').onclick = async () => {
 };
 window.addEventListener('resize', resize);
 resize();
+calibrate();
+dev.textContent += '  |  sync ' + SYNC.toFixed(2) + ' ms';
 note('idle — tap A, then B, C, D, E. Send me the table.');
 </script>
 </body>

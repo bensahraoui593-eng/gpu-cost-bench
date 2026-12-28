@@ -26,8 +26,16 @@ Fill is **not** the binding term. The rest was unmeasured. This bench measures t
 | E | cpu | 1 M / 4 M / 16 M dependent mul-add in JS, no GL at all | \(t_{\text{cpu}}\) — Mops/s, the CPU term in isolation |
 | F | soak | 10 min of fixed load, sampling every 60 s | \(t_{\text{therm}}\) — throttling curve |
 
-Timing: each frame repeats the workload `reps` times and calls `gl.finish()`, then divides, so costs
-below the 90 Hz vsync interval are still resolvable. Median of 20–45 frames per data point.
+Timing: each sample repeats the workload `reps` times, then blocks on `gl.finish()` **plus a
+1-pixel `readPixels`** — `finish()` alone returns before the GPU is done on several drivers — and
+subtracts the calibrated readback overhead (shown in the header). Synchronous loop, no `rAF`
+dependency, so costs below the 90 Hz vsync interval are resolvable. Median of 25 samples per point.
+
+Validated in a headless run (SwiftShader): fill scales linearly with pixel count (10.85 / 2.62 /
+0.72 / 0.23 ms across 0.32 / 0.08 / 0.02 / 0.01 Mpx), draw cost is constant per call
+(17.6 µs at every n from 100 to 10 000), vertex rate is constant per vertex. Each term responds to
+its own variable and only to it — which is the property that makes the numbers on a real GPU
+interpretable.
 
 ## Reading the result
 
